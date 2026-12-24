@@ -1,4 +1,5 @@
 name: IL2CPP Dumper
+run-name: "Dump ${{ inputs.job_tag || inputs.output_name || 'il2cpp_dump' }}"
 
 on:
   workflow_dispatch:
@@ -7,10 +8,16 @@ on:
         description: "Sumber file input"
         type: choice
         required: true
-        default: package_url
+        default: release_job
         options:
+          - release_job
           - package_url
           - raw_urls
+      job_tag:
+        description: "Tag GitHub Release sementara (otomatis diisi oleh web)"
+        type: string
+        required: false
+        default: ""
       package_url:
         description: "Link download langsung .APK / .XAPK / .ZIP (jika mode = package_url)"
         type: string
@@ -59,17 +66,17 @@ on:
           - "30"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: il2cpp-dump-${{ github.ref }}
+  group: il2cpp-dump-${{ inputs.job_tag || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   dump:
     name: Extract & Run Il2CppDumper
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -84,13 +91,14 @@ jobs:
         id: prep
         env:
           INPUT_MODE: ${{ inputs.mode }}
+          JOB_TAG: ${{ inputs.job_tag }}
           PACKAGE_URL: ${{ inputs.package_url }}
           LIB_URL: ${{ inputs.libil2cpp_url }}
           META_URL: ${{ inputs.metadata_url }}
           OUTPUT_NAME: ${{ inputs.output_name }}
         run: |
           set -euo pipefail
-          mkdir -p work/input work/extracted work/output work/dumper
+          mkdir -p work/input work/extracted work/output work/dumper work/parts
 
           SAFE_NAME="$(python3 -c '
           import os, re
@@ -100,7 +108,12 @@ jobs:
           ')"
           echo "safe_name=${SAFE_NAME}" >> "$GITHUB_OUTPUT"
 
-          if [ "$INPUT_MODE" = "package_url" ]; then
+          if [ "$INPUT_MODE" = "release_job" ]; then
+            if [ -z "$JOB_TAG" ]; then
+              echo "::error::Mode release_job dipilih, tetapi job_tag kosong."
+              exit 1
+            fi
+          elif [ "$INPUT_MODE" = "package_url" ]; then
             if [ -z "$PACKAGE_URL" ]; then
               echo "::error::Mode package_url dipilih, tetapi package_url kosong."
               exit 1
@@ -112,7 +125,91 @@ jobs:
             fi
           fi
 
-      - name: Download input files
+      - name: Download uploaded parts from GitHub Release
+        id: fetch_release
+        if: inputs.mode == 'release_job'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          JOB_TAG: ${{ inputs.job_tag }}
+        run: |
+          python3 - <<'PY'
+          import gzip, json, os, re, shutil, sys, urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          tag = os.environ["JOB_TAG"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "il2cpp-dumper-actions",
+          }
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req) as resp:
+              release = json.loads(resp.read().decode("utf-8"))
+
+          release_id = release["id"]
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write(f"release_id={release_id}\n")
+
+          assets = release.get("assets", [])
+
+          def collect(prefix):
+              pat = re.compile(rf"^{re.escape(prefix)}\.(gz|raw)\.part(\d+)$")
+              items = []
+              for a in assets:
+                  m = pat.match(a["name"])
+                  if m:
+                      items.append((int(m.group(2)), m.group(1), a))
+              items.sort(key=lambda x: x[0])
+              return items
+
+          def download_and_join(kind, out_path):
+              items = collect(kind)
+              if not items:
+                  print(f"::error::Tidak ada asset upload untuk '{kind}' di release {tag}.")
+                  sys.exit(1)
+              enc = items[0][1]
+              joined_path = f"work/parts/{kind}.{enc}"
+              with open(joined_path, "wb") as out:
+                  for idx, item_enc, asset in items:
+                      if item_enc != enc:
+                          print(f"::error::Encoding part tidak konsisten untuk {kind}.")
+                          sys.exit(1)
+                      print(f"Downloading {asset['name']} ({asset['size']} bytes)...")
+                      dl_req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                          headers={
+                              "Authorization": f"Bearer {token}",
+                              "Accept": "application/octet-stream",
+                              "User-Agent": "il2cpp-dumper-actions",
+                          },
+                      )
+                      with urllib.request.urlopen(dl_req) as r:
+                          shutil.copyfileobj(r, out, length=8 * 1024 * 1024)
+
+              if enc == "gz":
+                  print(f"Decompressing {joined_path} -> {out_path}...")
+                  with gzip.open(joined_path, "rb") as src, open(out_path, "wb") as dst:
+                      shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+              else:
+                  shutil.move(joined_path, out_path)
+
+              print(f"Ready: {out_path} ({os.path.getsize(out_path)} bytes)")
+
+          download_and_join("lib", "work/extracted/libil2cpp.so")
+          download_and_join("meta", "work/extracted/global-metadata.dat")
+          PY
+          ls -lh work/extracted/
+
+      - name: Download input files from URL
+        if: inputs.mode != 'release_job'
         env:
           INPUT_MODE: ${{ inputs.mode }}
           PACKAGE_URL: ${{ inputs.package_url }}
@@ -173,35 +270,29 @@ jobs:
               return 3
 
           if not zipfile.is_zipfile(pkg_path):
-              print("::error::File yang di-download bukan archive ZIP/APK/XAPK yang valid (mungkin link mengarah ke halaman HTML?).")
+              print("::error::File yang di-download bukan archive ZIP/APK/XAPK yang valid.")
               sys.exit(1)
 
           best_lib = None
           best_score = 0
           meta_found = None
 
-          def scan_zip(zf: zipfile.ZipFile, source_label: str, loader):
-              nonlocal best_lib, best_score, meta_found
-              for info in zf.infolist():
+          with zipfile.ZipFile(pkg_path, "r") as outer:
+              for info in outer.infolist():
                   if info.is_dir():
                       continue
                   score = arch_score(info.filename)
                   if score > best_score:
                       best_score = score
-                      best_lib = (source_label, info, loader)
+                      best_lib = ("package.zip", info, None)
                   if not meta_found and info.filename.lower().endswith("global-metadata.dat"):
-                      meta_found = (source_label, info, loader)
-
-          with zipfile.ZipFile(pkg_path, "r") as outer:
-              scan_zip(outer, "package.zip", lambda info: outer.read(info))
+                      meta_found = ("package.zip", info, None)
 
               nested_apks = sorted(
                   [i for i in outer.infolist() if not i.is_dir() and i.filename.lower().endswith(".apk")],
                   key=lambda i: apk_priority(i.filename),
               )
 
-              # Simpan buffer APK nested sementara agar bisa diekstrak bila diperlukan
-              extracted_nested = []
               if not best_lib or not meta_found:
                   os.makedirs("work/nested", exist_ok=True)
                   for idx, apk_info in enumerate(nested_apks):
@@ -227,7 +318,6 @@ jobs:
                                   best_lib = (apk_info.filename, info.filename, nested_path)
                               if not meta_found and info.filename.lower().endswith("global-metadata.dat"):
                                   meta_found = (apk_info.filename, info.filename, nested_path)
-                      extracted_nested.append(nested_path)
 
               if not best_lib:
                   print("::error::libil2cpp.so tidak ditemukan di dalam package.")
@@ -326,9 +416,61 @@ jobs:
             work/extracted/global-metadata.dat \
             work/output
 
-          # Sertakan global-metadata.dat ke hasil dump
           cp work/extracted/global-metadata.dat work/output/global-metadata.dat
           ls -lh work/output/
+
+      - name: Pack and attach result.zip to GitHub Release
+        if: inputs.mode == 'release_job'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          SAFE_NAME: ${{ steps.prep.outputs.safe_name }}
+        run: |
+          set -euo pipefail
+          (cd work/output && zip -r -9 "../${SAFE_NAME}.zip" .)
+          ls -lh "work/${SAFE_NAME}.zip"
+
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          tag = os.environ["JOB_TAG"]
+          zip_path = f"work/{os.environ['SAFE_NAME']}.zip"
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "il2cpp-dumper-actions",
+          }
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req) as resp:
+              release = json.loads(resp.read().decode("utf-8"))
+          release_id = release["id"]
+
+          size = os.path.getsize(zip_path)
+          with open(zip_path, "rb") as f:
+              up_req = urllib.request.Request(
+                  f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name=result.zip",
+                  data=f.read(),
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/zip",
+                      "Content-Length": str(size),
+                      "User-Agent": "il2cpp-dumper-actions",
+                  },
+              )
+              with urllib.request.urlopen(up_req) as up_resp:
+                  res = json.loads(up_resp.read().decode("utf-8"))
+                  print(f"Uploaded result.zip ({res.get('size')} bytes) to release {tag}")
+          PY
 
       - name: Upload dump artifact
         uses: actions/upload-artifact@v4
@@ -337,3 +479,48 @@ jobs:
           path: work/output/
           retention-days: ${{ fromJSON(inputs.retention_days) }}
           if-no-files-found: error
+
+      - name: Cleanup temporary upload parts from release
+        if: always() && inputs.mode == 'release_job'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          JOB_TAG: ${{ inputs.job_tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          tag = os.environ["JOB_TAG"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "il2cpp-dumper-actions",
+          }
+
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req) as resp:
+                  release = json.loads(resp.read().decode("utf-8"))
+          except Exception as e:
+              print(f"Skip cleanup: {e}")
+              raise SystemExit(0)
+
+          pat = re.compile(r"^(lib|meta)\.(gz|raw)\.part\d+$")
+          for asset in release.get("assets", []):
+              if pat.match(asset["name"]):
+                  try:
+                      del_req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                          method="DELETE",
+                          headers=headers,
+                      )
+                      with urllib.request.urlopen(del_req):
+                          print(f"Deleted temp asset: {asset['name']}")
+                  except Exception as e:
+                      print(f"Failed deleting {asset['name']}: {e}")
+          PY
