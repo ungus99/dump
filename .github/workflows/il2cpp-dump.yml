@@ -1,0 +1,339 @@
+name: IL2CPP Dumper
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Sumber file input"
+        type: choice
+        required: true
+        default: package_url
+        options:
+          - package_url
+          - raw_urls
+      package_url:
+        description: "Link download langsung .APK / .XAPK / .ZIP (jika mode = package_url)"
+        type: string
+        required: false
+        default: ""
+      libil2cpp_url:
+        description: "Link download langsung libil2cpp.so (jika mode = raw_urls)"
+        type: string
+        required: false
+        default: ""
+      metadata_url:
+        description: "Link download langsung global-metadata.dat (jika mode = raw_urls)"
+        type: string
+        required: false
+        default: ""
+      arch:
+        description: "Arsitektur pilihan saat ekstrak APK/XAPK"
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+      include_dummy_dll:
+        description: "Sertakan folder DummyDll (ukuran zip jadi lebih besar)"
+        type: boolean
+        required: false
+        default: false
+      output_name:
+        description: "Nama file output zip / artifact (tanpa .zip)"
+        type: string
+        required: false
+        default: il2cpp_dump
+      retention_days:
+        description: "Masa simpan artifact di GitHub (hari)"
+        type: choice
+        required: true
+        default: "7"
+        options:
+          - "1"
+          - "3"
+          - "7"
+          - "14"
+          - "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: il2cpp-dump-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dump:
+    name: Extract & Run Il2CppDumper
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 6
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "6.0.x"
+
+      - name: Validate inputs and prepare workspace
+        id: prep
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          PACKAGE_URL: ${{ inputs.package_url }}
+          LIB_URL: ${{ inputs.libil2cpp_url }}
+          META_URL: ${{ inputs.metadata_url }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/input work/extracted work/output work/dumper
+
+          SAFE_NAME="$(python3 -c '
+          import os, re
+          raw = os.environ.get("OUTPUT_NAME", "il2cpp_dump").strip()
+          safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+          print(safe or "il2cpp_dump")
+          ')"
+          echo "safe_name=${SAFE_NAME}" >> "$GITHUB_OUTPUT"
+
+          if [ "$INPUT_MODE" = "package_url" ]; then
+            if [ -z "$PACKAGE_URL" ]; then
+              echo "::error::Mode package_url dipilih, tetapi package_url kosong."
+              exit 1
+            fi
+          else
+            if [ -z "$LIB_URL" ] || [ -z "$META_URL" ]; then
+              echo "::error::Mode raw_urls dipilih, tetapi libil2cpp_url atau metadata_url kosong."
+              exit 1
+            fi
+          fi
+
+      - name: Download input files
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          PACKAGE_URL: ${{ inputs.package_url }}
+          LIB_URL: ${{ inputs.libil2cpp_url }}
+          META_URL: ${{ inputs.metadata_url }}
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_MODE" = "package_url" ]; then
+            echo "Downloading package..."
+            curl -fSL --retry 3 --retry-delay 3 -A "Mozilla/5.0" -o work/input/package.zip "$PACKAGE_URL"
+            ls -lh work/input/package.zip
+          else
+            echo "Downloading libil2cpp.so..."
+            curl -fSL --retry 3 --retry-delay 3 -A "Mozilla/5.0" -o work/extracted/libil2cpp.so "$LIB_URL"
+            echo "Downloading global-metadata.dat..."
+            curl -fSL --retry 3 --retry-delay 3 -A "Mozilla/5.0" -o work/extracted/global-metadata.dat "$META_URL"
+            ls -lh work/extracted/
+          fi
+
+      - name: Extract libil2cpp.so and global-metadata.dat from package
+        if: inputs.mode == 'package_url'
+        env:
+          PREFERRED_ARCH: ${{ inputs.arch }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          pkg_path = "work/input/package.zip"
+          out_dir = "work/extracted"
+          preferred = os.environ.get("PREFERRED_ARCH", "auto")
+
+          def arch_score(name: str) -> int:
+              low = name.lower()
+              if not low.endswith("libil2cpp.so"):
+                  return 0
+              if preferred != "auto" and f"/{preferred}/" in low:
+                  return 100
+              if "arm64-v8a" in low:
+                  return 40
+              if "armeabi-v7a" in low:
+                  return 30
+              if "x86_64" in low:
+                  return 20
+              return 10
+
+          def apk_priority(name: str) -> int:
+              low = name.lower()
+              if not low.endswith(".apk"):
+                  return 999
+              if preferred != "auto" and preferred.replace("-", "_") in low.replace("-", "_"):
+                  return 0
+              if any(k in low for k in ("arm64", "armeabi", "x86")):
+                  return 1
+              if "asset_pack" not in low and "assetpack" not in low:
+                  return 2
+              return 3
+
+          if not zipfile.is_zipfile(pkg_path):
+              print("::error::File yang di-download bukan archive ZIP/APK/XAPK yang valid (mungkin link mengarah ke halaman HTML?).")
+              sys.exit(1)
+
+          best_lib = None
+          best_score = 0
+          meta_found = None
+
+          def scan_zip(zf: zipfile.ZipFile, source_label: str, loader):
+              nonlocal best_lib, best_score, meta_found
+              for info in zf.infolist():
+                  if info.is_dir():
+                      continue
+                  score = arch_score(info.filename)
+                  if score > best_score:
+                      best_score = score
+                      best_lib = (source_label, info, loader)
+                  if not meta_found and info.filename.lower().endswith("global-metadata.dat"):
+                      meta_found = (source_label, info, loader)
+
+          with zipfile.ZipFile(pkg_path, "r") as outer:
+              scan_zip(outer, "package.zip", lambda info: outer.read(info))
+
+              nested_apks = sorted(
+                  [i for i in outer.infolist() if not i.is_dir() and i.filename.lower().endswith(".apk")],
+                  key=lambda i: apk_priority(i.filename),
+              )
+
+              # Simpan buffer APK nested sementara agar bisa diekstrak bila diperlukan
+              extracted_nested = []
+              if not best_lib or not meta_found:
+                  os.makedirs("work/nested", exist_ok=True)
+                  for idx, apk_info in enumerate(nested_apks):
+                      if best_lib and meta_found:
+                          break
+                      print(f"Scanning nested APK: {apk_info.filename}")
+                      nested_path = os.path.join("work/nested", f"part_{idx}.apk")
+                      with outer.open(apk_info, "r") as src, open(nested_path, "wb") as dst:
+                          while True:
+                              chunk = src.read(8 * 1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+                      if not zipfile.is_zipfile(nested_path):
+                          continue
+                      with zipfile.ZipFile(nested_path, "r") as inner:
+                          for info in inner.infolist():
+                              if info.is_dir():
+                                  continue
+                              score = arch_score(info.filename)
+                              if score > best_score:
+                                  best_score = score
+                                  best_lib = (apk_info.filename, info.filename, nested_path)
+                              if not meta_found and info.filename.lower().endswith("global-metadata.dat"):
+                                  meta_found = (apk_info.filename, info.filename, nested_path)
+                      extracted_nested.append(nested_path)
+
+              if not best_lib:
+                  print("::error::libil2cpp.so tidak ditemukan di dalam package.")
+                  sys.exit(1)
+              if not meta_found:
+                  print("::error::global-metadata.dat tidak ditemukan di dalam package.")
+                  sys.exit(1)
+
+              def write_entry(entry, dst_path):
+                  src_label, item, ref = entry
+                  if isinstance(ref, str):
+                      with zipfile.ZipFile(ref, "r") as zf, zf.open(item, "r") as src, open(dst_path, "wb") as dst:
+                          while True:
+                              chunk = src.read(8 * 1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+                      print(f"Extracted {item} (from {src_label}) -> {dst_path}")
+                  else:
+                      with outer.open(item, "r") as src, open(dst_path, "wb") as dst:
+                          while True:
+                              chunk = src.read(8 * 1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+                      print(f"Extracted {item.filename} (from {src_label}) -> {dst_path}")
+
+              write_entry(best_lib, os.path.join(out_dir, "libil2cpp.so"))
+              write_entry(meta_found, os.path.join(out_dir, "global-metadata.dat"))
+          PY
+          ls -lh work/extracted/
+
+      - name: Check metadata magic & optional decrypt hook
+        run: |
+          python3 - <<'PY'
+          import os, struct, subprocess, sys
+
+          meta_path = "work/extracted/global-metadata.dat"
+          with open(meta_path, "rb") as f:
+              header = f.read(8)
+          if len(header) < 8:
+              print("::error::global-metadata.dat terlalu kecil atau rusak.")
+              sys.exit(1)
+
+          magic, version = struct.unpack("<II", header)
+          print(f"Metadata magic: 0x{magic:08X}, version: {version}")
+
+          if magic != 0xFAB11BAF:
+              hook = "scripts/decrypt_metadata.py"
+              if os.path.isfile(hook):
+                  print(f"Magic tidak standar, menjalankan custom hook: {hook}")
+                  subprocess.check_call([sys.executable, hook, meta_path, meta_path])
+                  with open(meta_path, "rb") as f:
+                      magic, version = struct.unpack("<II", f.read(8))
+                  print(f"Setelah decrypt — magic: 0x{magic:08X}, version: {version}")
+              else:
+                  print(
+                      "::warning::global-metadata.dat tampaknya terenkripsi/tidak standar "
+                      "(magic bukan 0xFAB11BAF). Il2CppDumper standar kemungkinan akan gagal "
+                      "kecuali kamu menambahkan scripts/decrypt_metadata.py di repo private."
+                  )
+          PY
+
+      - name: Download and configure Il2CppDumper
+        env:
+          INCLUDE_DUMMY_DLL: ${{ inputs.include_dummy_dll }}
+        run: |
+          set -euo pipefail
+          DUMPER_URL="https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net6-v6.7.46.zip"
+          curl -fSL -o work/dumper.zip "$DUMPER_URL"
+          unzip -q work/dumper.zip -d work/dumper
+
+          python3 - <<'PY'
+          import json, os
+
+          cfg_path = "work/dumper/config.json"
+          include_dll = os.environ.get("INCLUDE_DUMMY_DLL", "false").lower() == "true"
+
+          with open(cfg_path, "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+
+          cfg["RequireAnyKey"] = False
+          cfg["GenerateDummyDll"] = include_dll
+
+          with open(cfg_path, "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+
+          print(f"Configured config.json: RequireAnyKey=False, GenerateDummyDll={include_dll}")
+          PY
+
+      - name: Run Il2CppDumper
+        run: |
+          set -euo pipefail
+          dotnet work/dumper/Il2CppDumper.dll \
+            work/extracted/libil2cpp.so \
+            work/extracted/global-metadata.dat \
+            work/output
+
+          # Sertakan global-metadata.dat ke hasil dump
+          cp work/extracted/global-metadata.dat work/output/global-metadata.dat
+          ls -lh work/output/
+
+      - name: Upload dump artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.prep.outputs.safe_name }}
+          path: work/output/
+          retention-days: ${{ fromJSON(inputs.retention_days) }}
+          if-no-files-found: error
