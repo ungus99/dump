@@ -414,7 +414,15 @@ jobs:
           dotnet work/dumper/Il2CppDumper.dll \
             work/extracted/libil2cpp.so \
             work/extracted/global-metadata.dat \
-            work/output
+            work/output </dev/null 2>&1 | tee work/dumper.log
+
+          echo "--- Output files ---"
+          ls -lh work/output/
+
+          if [ ! -f work/output/dump.cs ]; then
+            echo "::error::Il2CppDumper selesai tanpa menghasilkan dump.cs. Cek output log di atas (kemungkinan gagal auto-find CodeRegistration/MetadataRegistration atau format binary/metadata khusus)."
+            exit 1
+          fi
 
           cp work/extracted/global-metadata.dat work/output/global-metadata.dat
           ls -lh work/output/
